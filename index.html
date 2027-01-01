@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Gujarat Drive: Ahmedabad Edition</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#123;color:#fff;font:600 14px system-ui,sans-serif;touch-action:none;user-select:none;-webkit-user-select:none}
+canvas{display:block}
+.ui{position:fixed}
+button,select{font:inherit;color:#fff;background:#0b6b4fdd;border:2px solid #fff;border-radius:8px;padding:8px}
+#top{top:8px;left:8px;right:140px;display:flex;gap:6px;flex-wrap:wrap}
+#map{top:8px;right:8px;width:124px;height:124px;border:2px solid #fff;border-radius:8px;background:#182018}
+#info{top:58px;left:8px;text-shadow:0 1px 3px #000;pointer-events:none}
+#dash{bottom:10px;left:50%;transform:translateX(-50%);text-align:center;text-shadow:0 1px 3px #000}
+#dash b{font-size:36px}
+.pad{width:72px;height:72px;border-radius:50%;bottom:16px}
+#L{left:16px}#R{left:100px}#G{right:16px}#B{right:100px}#H{right:16px;bottom:100px}
+#credit{bottom:0;left:8px;font-size:10px}
+#credit a{color:#fff}
+</style></head><body>
+<div class="ui" id="top">
+<button id="cam">Camera</button><button id="veh">Motorcycle</button><button id="night">Night</button>
+<select id="go"><option value="">Set destination</option></select>
+<button id="jump">Jump there</button>
+<select id="tr"><option value="0">No traffic</option><option value="8" selected>Light traffic</option><option value="20">Heavy traffic</option></select>
+</div>
+<canvas class="ui" id="map" width="248" height="248"></canvas>
+<div class="ui" id="info">Loading map…</div>
+<div class="ui" id="dash"><b id="spd">0</b> km/h<br>Gear <span id="gear">N</span></div>
+<button class="ui pad" id="L">Left</button><button class="ui pad" id="R">Right</button>
+<button class="ui pad" id="G">Gas</button><button class="ui pad" id="B">Brake</button><button class="ui pad" id="H">Hand brake</button>
+<div class="ui" id="credit">Map data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>, ODbL</div>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+<script type="module">
+import * as THREE from 'three';
+import {mergeGeometries} from 'three/addons/utils/BufferGeometryUtils.js';
+const $=id=>document.getElementById(id);
+const LAT=23.0225,LON=72.5714,MX=111320*Math.cos(LAT*Math.PI/180),MZ=110750,T=.008;
+const project=(la,lo)=>[(lo-LON)*MX,-(la-LAT)*MZ];
+const PLACES={'Sabarmati Ashram':[23.0608,72.5809],'Kankaria Lake':[23.0063,72.6010],'Sidi Saiyyed Mosque':[23.0270,72.5810],'CG Road':[23.0276,72.5580],'ISCON, SG Highway':[23.0258,72.5070],'Kalupur station':[23.0270,72.6010],'Science City':[23.0785,72.4950],'Airport':[23.0734,72.6266]};
+for(const n in PLACES)$('go').add(new Option(n,n));
+
+const ren=new THREE.WebGLRenderer({antialias:true});
+ren.setPixelRatio(Math.min(devicePixelRatio,1.5));document.body.prepend(ren.domElement);
+const scene=new THREE.Scene(),cam=new THREE.PerspectiveCamera(65,1,.5,2500);
+const resize=()=>{ren.setSize(innerWidth,innerHeight);cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix()};
+addEventListener('resize',resize);resize();
+const hemi=new THREE.HemisphereLight(0xcfe6ff,0x8a7350,1.8),sun=new THREE.DirectionalLight(0xfff1d6,2);
+sun.position.set(200,400,100);scene.add(hemi,sun);
+scene.fog=new THREE.Fog(0xbfd8ea,300,1400);scene.background=scene.fog.color;
+const mat=c=>new THREE.MeshStandardMaterial({color:c,roughness:.9});
+const ground=new THREE.Mesh(new THREE.PlaneGeometry(6000,6000).rotateX(-Math.PI/2),mat(0xb09a72));scene.add(ground);
+const ROAD=mat(0x3b3d42),WATER=mat(0x3f7f99),RAIL=mat(0x7a3fb0);
+const BUILD=new THREE.MeshStandardMaterial({vertexColors:true,roughness:.8});
+const WIDTH={motorway:16,trunk:15,primary:13,secondary:11,tertiary:9,residential:6,unclassified:6,service:4,living_street:5,busway:7};
+
+// ---------- streaming tiles ----------
+const tiles=new Map();let busy=false,wait=0;
+const SERVERS=['https://overpass-api.de/api/interpreter','https://overpass.private.coffee/api/interpreter'];let server=0;
+async function fetchTile(i,j){
+  const key='https://tiles.local/v1/'+i+'_'+j;let store;
+  try{store=await caches.open('gd-tiles');const hit=await store.match(key);if(hit)return hit.json()}catch{}
+  const bb=[j*T,i*T,(j+1)*T,(i+1)*T].map(v=>v.toFixed(5)).join(',');
+  const q=`[out:json][timeout:25][bbox:${bb}];(way[highway];way[building];way[natural=water];relation[natural=water];way[railway=subway];);out geom;`;
+  const r=await fetch(SERVERS[server],{method:'POST',body:new URLSearchParams({data:q})});
+  if(!r.ok)throw Error('map server '+r.status);
+  const data=await r.json();
+  if(data.remark)throw Error('map server busy');
+  try{await store.put(key,new Response(JSON.stringify(data)))}catch{}
+  return data;
+}
+function ribbon(out,p,w){
+  for(let k=1;k<p.length;k++){
+    const a=p[k-1],b=p[k],l=Math.hypot(b[0]-a[0],b[1]-a[1]);if(!l)continue;
+    const dx=(b[0]-a[0])/l,dz=(b[1]-a[1])/l,nx=dz*w/2,nz=-dx*w/2,e=w*.25;
+    const s=[a[0]-dx*e,a[1]-dz*e],t=[b[0]+dx*e,b[1]+dz*e];
+    for(const[q,m]of[[s,1],[s,-1],[t,1],[s,-1],[t,-1],[t,1]])out.push(q[0]+nx*m,0,q[1]+nz*m);
+  }
+}
+const shape=p=>new THREE.Shape(p.map(q=>new THREE.Vector2(q[0],-q[1])));
+function rings(members){
+  const segs=members.filter(m=>m.role==='outer'&&m.geometry).map(m=>m.geometry.map(g=>project(g.lat,g.lon))),out=[];
+  const same=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1])<.5;
+  while(segs.length){
+    let r=segs.pop(),k;
+    do{k=segs.findIndex(s=>same(s[0],r.at(-1))||same(s.at(-1),r.at(-1)));
+      if(k>=0){let s=segs.splice(k,1)[0];if(!same(s[0],r.at(-1)))s.reverse();r=r.concat(s.slice(1))}}while(k>=0);
+    if(r.length>3&&same(r[0],r.at(-1)))out.push(r);
+  }
+  return out;
+}
+function build(data,i,j){
+  const tile={group:new THREE.Group(),roads:[],blocks:[]},road=[],rail=[],water=[],houses=[];
+  const[x0,z1]=project(j*T,i*T),[x1,z0]=project((j+1)*T,(i+1)*T);
+  for(const el of data.elements){
+    const t=el.tags||{};
+    if(el.type==='relation'){for(const r of rings(el.members))water.push(new THREE.ShapeGeometry(shape(r)).rotateX(-Math.PI/2));continue}
+    if(!el.geometry)continue;
+    const p=el.geometry.map(g=>project(g.lat,g.lon)),closed=p.length>3&&String(p[0])===String(p.at(-1));
+    if(t.building&&closed){
+      const[x,z]=p[0];if(x<x0||x>=x1||z<z0||z>=z1)continue;
+      const h=parseFloat(t.height)||3.2*(parseFloat(t['building:levels'])||1+el.id%4);
+      const g=new THREE.ExtrudeGeometry(shape(p),{depth:h,bevelEnabled:false}).rotateX(-Math.PI/2);
+      const c=new THREE.Color([0xe8d3ac,0xd9a066,0xc9cdd1,0xb86f52,0xf0e6d2][el.id%5]),n=g.attributes.position.count,col=new Float32Array(n*3);
+      for(let k=0;k<n;k++)c.toArray(col,k*3);
+      g.setAttribute('color',new THREE.BufferAttribute(col,3));houses.push(g);
+      const xs=p.map(q=>q[0]),zs=p.map(q=>q[1]);
+      tile.blocks.push({p,a:Math.min(...xs),b:Math.max(...xs),c:Math.min(...zs),d:Math.max(...zs)});
+    }else if(t.natural==='water'&&closed)water.push(new THREE.ShapeGeometry(shape(p)).rotateX(-Math.PI/2));
+    else if(t.railway==='subway'){if(!t.tunnel)ribbon(rail,p,3)}
+    else if(t.highway){
+      const w=WIDTH[t.highway.replace('_link','')];if(!w)continue;
+      ribbon(road,p,w);tile.roads.push({p,w,one:t.oneway==='yes',name:t.name||''});
+    }
+  }
+  const add=(g,m,y)=>{const mesh=new THREE.Mesh(g,m);mesh.position.y=y;tile.group.add(mesh)};
+  const flat=(v,m,y)=>{if(!v.length)return;const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(v,3));g.setAttribute('normal',new THREE.Float32BufferAttribute(v.map((_,k)=>k%3===1?1:0),3));add(g,m,y)};
+  flat(road,ROAD,.12);flat(rail,RAIL,.16);
+  if(water.length){add(mergeGeometries(water),WATER,.04);water.forEach(g=>g.dispose())}
+  if(houses.length){add(mergeGeometries(houses),BUILD,0);houses.forEach(g=>g.dispose())}
+  scene.add(tile.group);return tile;
+}
+async function stream(){
+  const lo=LON+pos.x/MX,la=LAT-pos.z/MZ,ci=Math.floor(lo/T),cj=Math.floor(la/T);
+  for(const[k,t]of tiles){const[i,j]=k.split(',').map(Number);
+    if(Math.abs(i-ci)>2||Math.abs(j-cj)>2){scene.remove(t.group);t.group.children.forEach(m=>m.geometry.dispose());tiles.delete(k)}}
+  if(busy||performance.now()<wait)return;
+  const want=[[0,0],[1,0],[-1,0],[0,1],[0,-1],[1,1],[1,-1],[-1,1],[-1,-1]].map(([a,b])=>[ci+a,cj+b]).find(([i,j])=>!tiles.has(i+','+j));
+  if(!want)return;
+  busy=true;$('info').textContent='Loading map…';
+  try{const[i,j]=want;tiles.set(i+','+j,build(await fetchTile(i,j),i,j));wait=performance.now()+1000;$('info').textContent='';}
+  catch(e){server=1-server;wait=performance.now()+8000;$('info').textContent='Map did not load ('+e.message+'). Retrying…'}
+  busy=false;
+}
+
+// ---------- vehicles ----------
+function box(g,w,h,d,c,x,y,z){const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),mat(c));m.position.set(x,y,z);g.add(m)}
+function vehicle(bike,color){
+  const g=new THREE.Group();g.wheels=[];
+  if(bike){box(g,.3,.35,1.3,color,0,.7,0);box(g,.45,.7,.35,0x222831,0,1.25,-.15);box(g,.3,.3,.3,0xf2f2f2,0,1.75,-.1);box(g,.8,.06,.06,0x111111,0,1.05,.55)}
+  else{box(g,1.7,.55,3.9,color,0,.65,0);box(g,1.55,.55,2,0x28414f,0,1.18,-.25);box(g,1.6,.08,1.7,color,0,1.48,-.3)}
+  for(const[x,z]of bike?[[0,.7],[0,-.65]]:[[-.82,1.3],[.82,1.3],[-.82,-1.3],[.82,-1.3]]){
+    const hub=new THREE.Group(),w=new THREE.Mesh(new THREE.CylinderGeometry(.33,.33,bike?.12:.25,14).rotateZ(Math.PI/2),mat(0x151515));
+    box(w,bike?.14:.27,.08,.45,0xbbbbbb,0,0,0);hub.add(w);hub.position.set(x,.33,z);g.add(hub);g.wheels.push({hub,w,front:z>0});
+  }
+  scene.add(g);return g;
+}
+const car=vehicle(false,0xc62828),moto=vehicle(true,0x1565c0);moto.visible=false;
+let me=car,heading=0,speed=0,steer=0,view=0,snap=true,dest=null;
+const pos=new THREE.Vector3();
+
+const held={};
+const KEYS={L:'ArrowLeft',R:'ArrowRight',G:'ArrowUp',B:'ArrowDown',H:' '};
+for(const id in KEYS){const b=$(id),set=v=>e=>{e.preventDefault();held[id]=v};
+  b.onpointerdown=set(true);b.onpointerup=b.onpointercancel=b.onlostpointercapture=set(false);
+  for(const[ev,v]of[['keydown',true],['keyup',false]])addEventListener(ev,e=>{if(e.key===KEYS[id])held[id]=v})}
+$('cam').onclick=()=>view=1-view;
+$('veh').onclick=()=>{me.visible=false;me=me===car?moto:car;me.visible=true;$('veh').textContent=me===car?'Motorcycle':'Car'};
+let night=false;
+$('night').onclick=()=>{night=!night;hemi.intensity=night?.5:1.8;sun.intensity=night?.15:2;scene.fog.color.set(night?0x0b1230:0xbfd8ea);$('night').textContent=night?'Day':'Night'};
+$('go').onchange=()=>{const p=PLACES[$('go').value];dest=p?project(...p):null};
+$('jump').onclick=()=>{if(dest){pos.set(dest[0],0,dest[1]);speed=0;snap=true}};
+
+function hit(x,z,r){
+  for(const t of tiles.values())for(const b of t.blocks){
+    if(x<b.a-r||x>b.b+r||z<b.c-r||z>b.d+r)continue;
+    for(let k=1;k<b.p.length;k++){const[ax,az]=b.p[k-1],[bx,bz]=b.p[k],dx=bx-ax,dz=bz-az;
+      const u=Math.max(0,Math.min(1,((x-ax)*dx+(z-az)*dz)/(dx*dx+dz*dz||1)));
+      if(Math.hypot(x-ax-dx*u,z-az-dz*u)<r)return true}
+  }
+  return false;
+}
+const roads=()=>[...tiles.values()].flatMap(t=>t.roads);
+function trySnap(){
+  let best=null,d=1e9;
+  for(const r of roads())for(let k=1;k<r.p.length;k++){const q=r.p[k-1],n=Math.hypot(q[0]-pos.x,q[1]-pos.z);if(n<d){d=n;best=[q,r.p[k]]}}
+  if(best&&d<600){const[a,b]=best;pos.set(a[0],0,a[1]);heading=Math.atan2(b[0]-a[0],b[1]-a[1]);snap=false}
+}
+function drive(dt){
+  const bike=me===moto,max=bike?30:42,was=speed;
+  if(held.G)speed+=(speed<0?14:(bike?9:7)*(1-Math.max(0,speed)/max))*dt;
+  if(held.B)speed-=(speed>.3?14:4)*dt;
+  speed-=speed*(held.H?2.2:.12)*dt;
+  if(!held.G&&!held.B&&Math.abs(speed)<.4)speed=0;
+  speed=Math.max(-8,Math.min(max,speed));
+  steer+=(((held.L?1:0)-(held.R?1:0))-steer)*Math.min(1,dt*6);
+  heading+=steer*speed/(bike?2:2.7)*Math.tan(.55/(1+Math.abs(speed)/(held.H?30:9)))*dt;
+  const nx=pos.x+Math.sin(heading)*speed*dt,nz=pos.z+Math.cos(heading)*speed*dt;
+  if(hit(nx,nz,bike?.6:1.4))speed=-speed*.25;else pos.set(nx,0,nz);
+  me.position.copy(pos);me.rotation.set(0,heading,bike?-steer*Math.min(.4,speed/40):0);
+  me.position.y=Math.max(-.03,Math.min(.03,(speed-was)*.1));
+  for(const w of me.wheels){w.w.rotation.x+=speed*dt/.33;if(w.front)w.hub.rotation.y=steer*.45}
+}
+
+// ---------- traffic (left-hand, follows loaded roads) ----------
+const KINDS=[[1.7,1.3,3.8,0xf5f5f5],[.5,1.2,1.8,0x333333],[1.4,1.7,2.6,0xf2c200],[2.5,3,10,0xd84315],[2.4,2.8,7,0x6d8b3c]];
+const traffic=[];
+function traffics(dt){
+  const want=+$('tr').value;
+  while(traffic.length>want)scene.remove(traffic.pop().m);
+  if(traffic.length<want){
+    const near=roads().filter(r=>r.w>=6&&Math.hypot(r.p[0][0]-pos.x,r.p[0][1]-pos.z)<300);
+    const r=near[Math.random()*near.length|0];
+    if(r&&Math.hypot(r.p[0][0]-pos.x,r.p[0][1]-pos.z)>30){
+      const[w,h,d,c]=KINDS[Math.random()*KINDS.length|0],m=new THREE.Group();box(m,w,h,d,c,0,h/2+.2,0);scene.add(m);
+      traffic.push({m,r,k:0,u:0,v:6+Math.random()*6});m.position.set(r.p[0][0],0,r.p[0][1]);}
+  }
+  for(let n=traffic.length-1;n>=0;n--){
+    const c=traffic[n],a=c.r.p[c.k],b=c.r.p[c.k+1];
+    if(!b||Math.hypot(c.m.position.x-pos.x,c.m.position.z-pos.z)>450){scene.remove(c.m);traffic.splice(n,1);continue}
+    const l=Math.hypot(b[0]-a[0],b[1]-a[1])||1,dx=(b[0]-a[0])/l,dz=(b[1]-a[1])/l,o=c.r.one?0:c.r.w/4;
+    const x=a[0]+dx*c.u+dz*o,z=a[1]+dz*c.u-dx*o;
+    const ahead=(pos.x-x)*dx+(pos.z-z)*dz;
+    if(!(ahead>0&&ahead<12&&Math.hypot(pos.x-x,pos.z-z)<12))c.u+=c.v*dt;
+    c.m.position.set(x,0,z);c.m.rotation.y=Math.atan2(dx,dz);
+    if(c.u>l){c.u=0;c.k++}
+  }
+}
+
+const map=$('map').getContext('2d');
+function drawMap(){
+  map.clearRect(0,0,248,248);map.save();map.translate(124,124);map.scale(.4,.4);map.translate(-pos.x,-pos.z);
+  map.strokeStyle='#ddd';map.beginPath();
+  for(const r of roads()){map.moveTo(...r.p[0]);for(const q of r.p)map.lineTo(...q)}
+  map.lineWidth=3;map.stroke();map.translate(pos.x,pos.z);
+  if(dest){const a=Math.atan2(dest[1]-pos.z,dest[0]-pos.x);map.strokeStyle='#ffb300';map.lineWidth=10;map.beginPath();map.moveTo(0,0);map.lineTo(Math.cos(a)*280,Math.sin(a)*280);map.stroke()}
+  map.rotate(-heading);map.fillStyle='#ff5252';map.beginPath();map.moveTo(0,24);map.lineTo(13,-15);map.lineTo(-13,-15);map.fill();map.restore();
+}
+
+let last=performance.now(),frame=0;
+ren.setAnimationLoop(now=>{
+  const dt=Math.min(.05,(now-last)/1000);last=now;frame++;
+  if(frame%15===1)stream();
+  if(snap)trySnap();else{drive(dt);traffics(dt)}
+  const fx=Math.sin(heading),fz=Math.cos(heading),back=view?-.3:9,up=view?1.6:4.5;
+  cam.position.set(pos.x-fx*back,up,pos.z-fz*back);
+  cam.lookAt(pos.x+fx*12,1,pos.z+fz*12);
+  me.visible=!view;ground.position.set(pos.x,0,pos.z);
+  $('spd').textContent=Math.round(Math.abs(speed)*3.6);
+  $('gear').textContent=speed<-.3?'R':speed<.3?'N':Math.min(5,1+(speed/8|0));
+  if(frame%10===0){drawMap();if(dest&&!snap&&!busy)$('info').textContent=$('go').value+': '+(Math.hypot(dest[0]-pos.x,dest[1]-pos.z)/1000).toFixed(1)+' km straight line'}
+  ren.render(scene,cam);
+});
+</script></body></html>
